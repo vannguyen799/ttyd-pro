@@ -201,21 +201,25 @@ static WCHAR *to_utf16(char *str) {
   return wstr;
 }
 
-// convert argv to cmdline for CreateProcessW
+// convert argv to cmdline for CreateProcessW. Grown to fit: a fixed buffer cut
+// long command lines (agent args from a --session-router URL) mid-argument.
 static WCHAR *join_args(char **argv) {
-  char args[256] = {0};
+  size_t len = 0;
+  char *args = xmalloc(1);
+  args[0] = '\0';
   char **ptr = argv;
   for (; *ptr; ptr++) {
     char *quoted = (char *) quote_arg(*ptr);
-    size_t arg_len = strlen(args) + 1;
     size_t quoted_len = strlen(quoted);
-    if (arg_len == 1) memset(args, 0, 2);
-    if (arg_len != 1) strcat(args, " ");
-    strncat(args, quoted, quoted_len);
+    args = xrealloc(args, len + quoted_len + 2);
+    if (len > 0) args[len++] = ' ';
+    memcpy(args + len, quoted, quoted_len + 1);
+    len += quoted_len;
     if (quoted != *ptr) free(quoted);
   }
-  if (args[255] != '\0') args[255] = '\0';  // truncate
-  return to_utf16(args);
+  WCHAR *cmdline = to_utf16(args);
+  free(args);
+  return cmdline;
 }
 
 static bool conpty_setup(HPCON *hnd, COORD size, STARTUPINFOEXW *si_ex, char **in_name, char **out_name) {

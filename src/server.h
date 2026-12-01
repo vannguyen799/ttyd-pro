@@ -26,6 +26,7 @@ struct endpoints {
   char *image;
   char *tabs;
   char *login;
+  char *sessions;
 };
 
 extern volatile bool force_exit;
@@ -85,6 +86,16 @@ struct pss_tty {
   pty_buf_t *pty_buf;
 
   int lws_close_status;
+
+  // --persist only (persist.c): the session this client is attached to, and
+  // how far into that session's output it has been sent.
+  struct persist_session *session;
+  struct pss_tty *session_next;
+  uint64_t sent;
+  bool resync;    // send a reset and a replay before the next output
+  bool paused;    // the client sent PAUSE
+  uint16_t columns, rows;
+  uint64_t last_active;
 };
 
 typedef struct {
@@ -116,6 +127,10 @@ struct server {
   bool exit_no_conn;       // whether exit on all clients disconnection
   char socket_path[255];   // UNIX domain socket path
   char terminal_type[30];  // terminal type to report
+  bool persist;            // keep processes in named sessions that outlive their clients
+  bool session_router;     // pick/create the session from ttyd-session.sh style URL args
+  size_t persist_buffer;   // output kept per session for replay, in bytes
+  int persist_idle;        // reap a session after this many seconds without clients (0 = never)
 
   uv_loop_t *loop;         // the libuv event loop
 };

@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "persist.h"
 #include "utils.h"
 #include "compat.h"
 
@@ -29,7 +30,7 @@
 volatile bool force_exit = false;
 struct lws_context *context;
 struct server *server;
-struct endpoints endpoints = {"/ws", "/", "/token", "", "/image-upload", "/tabs", "/login"};
+struct endpoints endpoints = {"/ws", "/", "/token", "", "/image-upload", "/tabs", "/login", "/sessions"};
 
 extern int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user, void *in, size_t len);
 extern int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, void *in, size_t len);
@@ -61,12 +62,26 @@ static lws_retry_bo_t retry = {
 
 // Options with no short form. Numbered past the ASCII range so getopt_long
 // hands them back without colliding with a letter.
-enum { OPT_TABS_FILE = 1000, OPT_SESSION_FILE, OPT_AUTH_MAX_AGE, OPT_COOKIE_PARTITIONED };
+enum {
+  OPT_TABS_FILE = 1000,
+  OPT_SESSION_FILE,
+  OPT_AUTH_MAX_AGE,
+  OPT_COOKIE_PARTITIONED,
+  OPT_PERSIST,
+  OPT_PERSIST_BUFFER,
+  OPT_PERSIST_IDLE,
+  OPT_SESSION_ROUTER
+};
 
 // How long a login is remembered by default. Browsers forget basic-auth
 // credentials on a whim, and every time they do it is another password prompt;
 // a month of not being asked is the point of the cookie.
 #define DEFAULT_AUTH_MAX_AGE (30 * 24 * 60 * 60)
+
+// --persist defaults: a megabyte of replay per session, and a day without any
+// client before a session is closed.
+#define DEFAULT_PERSIST_BUFFER (1024 * 1024)
+#define DEFAULT_PERSIST_IDLE (24 * 60 * 60)
 
 // command line options
 static const struct option options[] = {{"port", required_argument, NULL, 'p'},
@@ -86,6 +101,10 @@ static const struct option options[] = {{"port", required_argument, NULL, 'p'},
                                         {"session-file", required_argument, NULL, OPT_SESSION_FILE},
                                         {"auth-max-age", required_argument, NULL, OPT_AUTH_MAX_AGE},
                                         {"cookie-partitioned", no_argument, NULL, OPT_COOKIE_PARTITIONED},
+                                        {"persist", no_argument, NULL, OPT_PERSIST},
+                                        {"persist-buffer", required_argument, NULL, OPT_PERSIST_BUFFER},
+                                        {"persist-idle", required_argument, NULL, OPT_PERSIST_IDLE},
+                                        {"session-router", no_argument, NULL, OPT_SESSION_ROUTER},
 #if LWS_LIBRARY_VERSION_NUMBER >= 4000000
                                         {"ping-interval", required_argument, NULL, 'P'},
 #endif
@@ -142,6 +161,10 @@ static void print_help() {
           "        --auth-max-age      How long a successful login is remembered in a cookie, suffix s/m/h/d (default: 30d, use `0` to ask for the password every time the browser forgets it)\n"
           "        --session-file      File the issued login sessions are kept in, so they survive a restart (default: $XDG_STATE_HOME/ttyd/sessions, use `''` to keep them in memory only)\n"
           "        --cookie-partitioned  Send the login cookie as SameSite=None; Partitioned over https, so it works with ttyd in a cross-site iframe (env: TTYD_COOKIE_PARTITIONED=1)\n"
+          "        --persist           Keep the command running in a named session when its clients disconnect; reconnecting re-attaches and replays recent output, several clients may share a session (on Linux, tmux remains the more durable choice)\n"
+          "        --persist-buffer    Output kept per session and replayed on attach, suffix k/m (default: 1m)\n"
+          "        --persist-idle      Close a session after it has had no client this long, suffix s/m/h/d (default: 1d, use `0` to never close)\n"
+          "        --session-router    With --persist and --url-arg: read the URL args like ttyd-session.sh (name:<session>, cwd:<dir>, claude[:<args>], codex[:<args>], idle:<time>, noreap, restart)\n"
 #if LWS_LIBRARY_VERSION_NUMBER >= 4000000
           "    -P, --ping-interval     Websocket ping interval(sec) (default: 5)\n"
 #endif
@@ -178,6 +201,7 @@ static void print_config() {
     lwsl_notice("  websocket: %s\n", endpoints.ws);
     lwsl_notice("  image    : %s\n", endpoints.image);
     lwsl_notice("  tabs     : %s\n", endpoints.tabs);
+    if (server->persist) lwsl_notice("  sessions : %s\n", endpoints.sessions);
   }
   if (server->tabs_file != NULL) lwsl_notice("  tab layout file: %s\n", server->tabs_file);
   if (server->auth_header != NULL) lwsl_notice("  auth header: %s\n", server->auth_header);
@@ -197,6 +221,12 @@ static void print_config() {
   if (server->once) lwsl_notice("  once: true\n");
   if (server->exit_no_conn) lwsl_notice("  exit_no_conn: true\n");
   if (server->index != NULL) lwsl_notice("  custom index.html: %s\n", server->index);
+  if (server->persist) {
+    lwsl_notice("  persistent sessions: %lu bytes replay, idle close after %d seconds%s\n",
+                (unsigned long)server->persist_buffer, server->persist_idle,
+                server->persist_idle == 0 ? " (never)" : "");
+    if (server->session_router) lwsl_notice("  session router: true\n");
+  }
   if (server->cwd != NULL) lwsl_notice("  working directory: %s\n", server->cwd);
   if (!server->writable) lwsl_warn("The --writable option is not set, will start in readonly mode\n");
 }
@@ -211,6 +241,8 @@ static struct server *server_new(int argc, char **argv, int start) {
   ts->client_count = 0;
   ts->sig_code = SIGHUP;
   ts->auth_max_age = DEFAULT_AUTH_MAX_AGE;
+  ts->persist_buffer = DEFAULT_PERSIST_BUFFER;
+  ts->persist_idle = DEFAULT_PERSIST_IDLE;
   // Also read from the environment: whatever launches ttyd can then ask for it
   // without knowing whether the binary is new enough to accept the flag, which
   // an older one would refuse to start over.
@@ -349,6 +381,37 @@ static int parse_duration(const char *name, const char *str) {
 invalid:
   fprintf(stderr, "ttyd: invalid value for %s: %s\n", name, str);
   return -1;
+}
+
+// A byte count, or one with a k/m suffix. Returns 0 on anything unparseable or
+// outside what a replay buffer can sensibly be (64k .. 1g).
+static size_t parse_size(const char *name, const char *str) {
+  char *endptr;
+  errno = 0;
+  long long val = strtoll(str, &endptr, 10);
+  if (errno != 0 || endptr == str || val <= 0) goto invalid;
+
+  switch (*endptr) {
+    case 'k':
+    case 'K':
+      val *= 1024;
+      endptr++;
+      break;
+    case 'm':
+    case 'M':
+      val *= 1024 * 1024;
+      endptr++;
+      break;
+    default:
+      break;
+  }
+  if (*endptr != '\0' || val < 64 * 1024 || val > 1024 * 1024 * 1024) goto invalid;
+
+  return (size_t)val;
+
+invalid:
+  fprintf(stderr, "ttyd: invalid value for %s: %s (64k to 1g)\n", name, str);
+  return 0;
 }
 
 // Expand ~/ and make sure the directory is there, for the options that name a
@@ -604,6 +667,20 @@ int main(int argc, char **argv) {
       case OPT_COOKIE_PARTITIONED:
         server->cookie_partitioned = true;
         break;
+      case OPT_PERSIST:
+        server->persist = true;
+        break;
+      case OPT_PERSIST_BUFFER:
+        server->persist_buffer = parse_size("persist-buffer", optarg);
+        if (server->persist_buffer == 0) return -1;
+        break;
+      case OPT_PERSIST_IDLE:
+        server->persist_idle = parse_duration("persist-idle", optarg);
+        if (server->persist_idle < 0) return -1;
+        break;
+      case OPT_SESSION_ROUTER:
+        server->session_router = true;
+        break;
       case 'b': {
         char path[128];
         strncpy(path, optarg, 128);
@@ -613,7 +690,7 @@ int main(int argc, char **argv) {
 #define sc(f)                                  \
   strncpy(path + len, endpoints.f, 128 - len); \
   endpoints.f = strdup(path);
-        sc(ws) sc(index) sc(token) sc(parent) sc(image) sc(tabs) sc(login)
+        sc(ws) sc(index) sc(token) sc(parent) sc(image) sc(tabs) sc(login) sc(sessions)
 #undef sc
       } break;
 #if LWS_LIBRARY_VERSION_NUMBER >= 4000000
@@ -689,6 +766,11 @@ int main(int argc, char **argv) {
 
   if (server->command == NULL || strlen(server->command) == 0) {
     fprintf(stderr, "ttyd: missing start command\n");
+    return -1;
+  }
+
+  if (server->session_router && (!server->persist || !server->url_arg)) {
+    fprintf(stderr, "ttyd: --session-router requires --persist and --url-arg\n");
     return -1;
   }
 
@@ -809,6 +891,9 @@ int main(int argc, char **argv) {
     uv_signal_stop(&signals[i]);
   }
 #undef sig_count
+
+  // Sessions have no client to take them down with it, as upstream's do.
+  if (server->persist) persist_kill_all();
 
   lws_context_destroy(context);
 

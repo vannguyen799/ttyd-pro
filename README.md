@@ -34,12 +34,13 @@ deploy kit:
 | Area | What ttyd-pro adds |
 |------|--------------------|
 | Virtual keyboard | Grouped/scalable keys, tmux scroll & copy-mode controls, Claude/Codex slash-command shortcuts, custom buttons, Android/iOS input fixes |
-| Tabs | Multi-tab UI, auto-hide overlay bar, per-session tab groups, new tabs inherit the active tab's `cwd:`, per-tab sleep/wake, server-side tab layout shared across devices (`--tabs-file`) |
+| Tabs | Multi-tab UI, auto-hide overlay bar, per-session tab groups, new tabs inherit the active tab's `cwd:`, per-tab sleep/wake, server-side tab layout shared across devices (`--tabs-file`). What the browser keeps for one server (tab layout, saved credential, drafts) is keyed by the page's path, so several ttyd-pros behind one origin (`--base-path`, a proxy) never mix their tabs |
 | Mobile | Auto-reconnect on tab re-activation, client-side auth-token persistence, no leave-site alert (tmux persists) |
-| Auth | One password prompt per 30 days instead of one per browser restart — a successful login gets a `HttpOnly` session cookie that survives a ttyd restart (`--auth-max-age`, `--session-file`). A front-end that already authenticated the user can skip the prompt entirely: `POST /login` mints a one-time link (see below) |
+| Auth | One password prompt per 30 days instead of one per browser restart — a successful login gets a `HttpOnly` session cookie that survives a ttyd restart (`--auth-max-age`, `--session-file`). A front-end that already authenticated the user can skip the prompt entirely: `POST /login` mints a one-time link (see below). A reverse proxy that sends the credential on every request adds `X-Ttyd-No-Session: 1` so its requests get no session (and evict no browser login) |
 | Clipboard | Reliable copy-out under tmux, touch select mode, floating selection tooltip, Claude/Codex file paste-in (any type, multi-file, drag & drop) |
 | tmux | Mouse-driven pane switching, drag-to-copy, wheel/prefix scroll into copy-mode, buffer→clipboard keys |
 | Persistence | Pane layout restored after a reboot (resurrect/continuum, installed automatically), agent panes resumed into their own `claude`/`codex` session |
+| Detachable sessions | `--persist`: closing the tab detaches instead of killing the shell, reconnecting replays recent output, several tabs can share one session — natively, on Windows too (ConPTY). `--session-router` reads the `ttyd-session.sh` URL grammar (`name:`, `cwd:`, `claude:`/`codex:`, `restart`, …) without bash or tmux. See [Persistent sessions](#persistent-sessions) |
 | Deploy | One-command start of backend + UI, headless file-upload bridge, VPS bootstrap |
 
 The `deploy/` directory has its own [README](deploy/README.md) covering the runtime architecture,
@@ -100,8 +101,10 @@ powershell -ExecutionPolicy Bypass -c "& ([scriptblock]::Create((irm 'https://ra
 
 On macOS/Linux, the updater atomically replaces the installed file; a running ttyd process keeps
 using its current version until it is restarted, so the job does not kill live terminal/tmux
-sessions. Windows skips unchanged releases too, but an in-use executable may need ttyd to be
-stopped before a changed binary can be installed. Use `--disable-auto-update` (or
+sessions. Windows skips unchanged releases too; a running `ttyd-pro.exe` cannot be overwritten,
+so the installer renames it aside (`ttyd-pro.exe.old-*`, put back if the install fails) and the
+running ttyd keeps it until it is restarted; later runs delete the copies nothing uses any more.
+Use `--disable-auto-update` (or
 `-DisableAutoUpdate` on Windows) to remove the job.
 
 # Deploy quick start
@@ -236,6 +239,10 @@ OPTIONS:
     -I, --index             Custom index.html path
     -b, --base-path         Expected base path for requests coming from a reverse proxy (eg: /mounted/here, max length: 128)
         --cookie-partitioned  Send the login cookie as SameSite=None; Partitioned over https, so it works with ttyd in a cross-site iframe (env: TTYD_COOKIE_PARTITIONED=1)
+        --persist           Keep the command running in a named session when its clients disconnect; reconnecting re-attaches and replays recent output, several clients may share a session (on Linux, tmux remains the more durable choice)
+        --persist-buffer    Output kept per session and replayed on attach, suffix k/m (default: 1m)
+        --persist-idle      Close a session after it has had no client this long, suffix s/m/h/d (default: 1d, use `0` to never close)
+        --session-router    With --persist and --url-arg: read the URL args like ttyd-session.sh (name:<session>, cwd:<dir>, claude[:<args>], codex[:<args>], idle:<time>, noreap, restart)
     -P, --ping-interval     Websocket ping interval(sec) (default: 5)
     -6, --ipv6              Enable IPv6 support
     -S, --ssl               Enable SSL
@@ -306,6 +313,55 @@ page reads `/token` to get the credential it replays on reconnect, so whoever
 opens the link ends up holding the same password anyone typing it would — the
 "one-time" part is about the *link*, not about what it grants. Send links only
 to people you would give the password to.
+
+### Persistent sessions
+
+Upstream ttyd starts one process per WebSocket and kills it when the socket
+closes. On Linux this fork gets persistence from tmux instead
+(`deploy/scripts/ttyd-session.sh`), and **that remains the recommended setup
+there**: tmux sessions survive a ttyd restart, and with resurrect/continuum a
+reboot. `--persist` is for hosts without tmux — Windows above all — and keeps
+sessions inside ttyd itself, so they last as long as the ttyd process does.
+
+```console
+ttyd -W -c user:secret --persist --url-arg --session-router powershell.exe
+```
+
+- Closing a tab **detaches**. The process keeps running, and its last
+  `--persist-buffer` bytes of output (1 MiB by default) are replayed to whoever
+  attaches next — after a terminal reset and the terminal modes in force where
+  the replay starts (bracketed paste, mouse reporting, alternate screen), so a
+  replay that begins mid-stream still behaves. A full-screen program is nudged
+  to redraw.
+- **Several clients** can attach to one session. All of them see the output and
+  any of them can type; the terminal size follows whichever client most
+  recently typed or resized.
+- **Flow control** is per client. The PTY is read as long as at least one
+  client keeps up, so a single client still throttles the program as before,
+  while a slow or backgrounded tab cannot freeze the session for the others.
+  A client that falls behind by more than the buffer is not dropped: it is
+  reset and replayed from the buffer, as a reconnect would.
+- A session with no client is closed after `--persist-idle` (default 1 day,
+  `0` = never). When its process exits on its own, its clients are closed and
+  the session is gone.
+- Without `--session-router` every client shares one session, `main`.
+  `--once` and `--exit-no-conn` still end everything with the last client;
+  `--max-clients` counts connections, as before.
+
+With `--session-router` (requires `--url-arg`) the URL args select the session
+using the grammar of `ttyd-session.sh`, so the same links work on either setup:
+
+| Arg | Effect |
+|-----|--------|
+| `name:<name>` | Session to attach to (default `main`); also accepted positionally, as `<name>`, `tmux <name>` or `screen <name>`. Only `[A-Za-z0-9._-]` is kept, at most 64 characters |
+| `cwd:<dir>` | Working directory of a **new** session; `~` is expanded. A directory that does not exist falls back to the home directory, with a notice in the terminal |
+| `claude[:<args>]`, `codex[:<args>]` | A **new** session runs that agent instead of the command, with `<args>` split like a shell would (quotes keep spaces). It is looked up in `~/.local/bin`, then `PATH`, and run without a shell; when it exits, the session carries on with the command. On Windows only an `.exe` is run — an npm `.cmd` shim would hand the arguments to `cmd.exe` |
+| `restart` | Kill the named session and start it again from this URL (the UI's *Restart session* button) |
+| `idle:<time>`, `noreap` | This session's own idle timeout, or none at all; sticky across later opens |
+
+`GET /sessions` (same authentication as the rest) lists the live sessions as
+JSON — `name`, `cwd`, `command`, `clients`, `pid`, `createdAt`, `lastActivity`
+(epoch milliseconds). Processes get `TTYD_SESSION=<name>` in their environment.
 
 ## Browser Support
 

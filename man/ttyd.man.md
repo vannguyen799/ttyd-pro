@@ -92,6 +92,18 @@ ttyd 1 "September 2016" ttyd "User Manual"
   --cookie-partitioned
       Send the login cookie as SameSite=None; Secure; Partitioned when the request arrived over https (TLS, or X-Forwarded-Proto: https), so a login survives inside a cross-site iframe. Plain http keeps SameSite=Lax. Can also be enabled with the environment variable TTYD_COOKIE_PARTITIONED=1
 
+  --persist
+      Keep the command running in a named session when its clients disconnect. Reconnecting re-attaches and replays the session's recent output (after a terminal reset and the terminal modes in force where the replay starts); several clients may attach to one session, the terminal size following whichever most recently typed or resized. The PTY is read while at least one client keeps up, so a slow client cannot stall the others; one that falls behind by more than the buffer is reset and replayed. Sessions live as long as the ttyd process: on Linux, tmux (see ttyd-session.sh) remains the recommended way to persist; this option targets Windows and hosts without tmux. Without --session-router all clients share the session `main`. GET /sessions lists live sessions as JSON
+
+  --persist-buffer <size>
+      Output kept per session and replayed on attach, suffix k/m (default: 1m, range 64k to 1g)
+
+  --persist-idle <duration>
+      Close a session after it has had no client this long, suffix s/m/h/d (default: 1d, use `0` to never close)
+
+  --session-router
+      With --persist and --url-arg: choose the session from URL args using the grammar of ttyd-session.sh: name:<session> (or a positional name), cwd:<dir> for a new session (falls back to the home directory if it does not exist), claude[:<args>] / codex[:<args>] to run that agent instead of the command (then the command once it exits), idle:<duration>, noreap, and restart to recreate the session
+
   -P, --ping-interval
       Websocket ping interval(sec) (default: 5)
 

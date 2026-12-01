@@ -8,6 +8,7 @@
 
 #include "compat.h"
 #include "html.h"
+#include "persist.h"
 #include "server.h"
 #include "utils.h"
 
@@ -401,6 +402,17 @@ static void session_issue(char *out) {
   sessions_save();
 }
 
+// A client that sends the credential on every request — a reverse proxy
+// holding it, like Kasa's same-origin terminal — asks for no login session with
+// `X-Ttyd-No-Session: 1`. One per request would push real browser logins out of
+// the MAX_SESSIONS table and rewrite the session file every time.
+static bool session_declined(struct lws *wsi) {
+  static const char name[] = "x-ttyd-no-session:";
+  char buf[8];
+  int len = lws_hdr_custom_copy(wsi, buf, sizeof(buf), name, (int)sizeof(name) - 1);
+  return len > 0 && strcmp(buf, "1") == 0;
+}
+
 // Pull our token out of the Cookie header, into a buffer of at least
 // SESSION_TOKEN_HEX + 1 bytes. Anything the wrong length is not a token we
 // ever issued, so it is treated as absent.
@@ -666,7 +678,7 @@ static int check_auth(struct lws *wsi, struct pss_http *pss) {
     int len = lws_hdr_copy(wsi, buf, sizeof(buf), WSI_TOKEN_HTTP_AUTHORIZATION);
     if (len >= 7 && strstr(buf, "Basic ")) {
       if (!strcmp(buf + 6, server->credential)) {
-        if (server->auth_max_age > 0) session_issue(pss->cookie);
+        if (server->auth_max_age > 0 && !session_declined(wsi)) session_issue(pss->cookie);
         return AUTH_OK;
       }
     }
@@ -910,6 +922,29 @@ int callback_http(struct lws *wsi, enum lws_callback_reasons reason, void *user,
 
         pss->buffer = pss->ptr = saved;
         pss->len = saved_len;
+        lws_callback_on_writable(wsi);
+        break;
+      }
+
+      // Live --persist sessions, for whatever manages the routes (Kasa). Absent
+      // without --persist, as before the option existed.
+      if (server->persist && strcmp(pss->path, endpoints.sessions) == 0) {
+        char *list = persist_list_json();
+        size_t list_len = strlen(list);
+        if (lws_add_http_header_status(wsi, HTTP_STATUS_OK, &p, end) ||
+            lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_CONTENT_TYPE,
+                                         (unsigned char *)"application/json;charset=utf-8", 30, &p, end) ||
+            lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_CACHE_CONTROL, (unsigned char *)"no-store", 8, &p, end) ||
+            add_session_cookie(wsi, pss, &p, end) ||
+            lws_add_http_header_content_length(wsi, (unsigned long)list_len, &p, end) ||
+            lws_finalize_http_header(wsi, &p, end) ||
+            lws_write(wsi, buffer + LWS_PRE, p - (buffer + LWS_PRE), LWS_WRITE_HTTP_HEADERS) < 0) {
+          free(list);
+          return 1;
+        }
+
+        pss->buffer = pss->ptr = list;
+        pss->len = list_len;
         lws_callback_on_writable(wsi);
         break;
       }

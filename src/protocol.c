@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "persist.h"
 #include "pty.h"
 #include "server.h"
 #include "utils.h"
@@ -14,7 +15,7 @@
 // initial message list
 static char initial_cmds[] = {SET_WINDOW_TITLE, SET_PREFERENCES};
 
-static int send_initial_message(struct lws *wsi, int index) {
+static int send_initial_message(struct lws *wsi, struct pss_tty *pss, int index) {
   unsigned char message[LWS_PRE + 1 + 4096];
   unsigned char *p = &message[LWS_PRE];
   char buffer[128];
@@ -22,10 +23,12 @@ static int send_initial_message(struct lws *wsi, int index) {
 
   char cmd = initial_cmds[index];
   switch (cmd) {
-    case SET_WINDOW_TITLE:
+    case SET_WINDOW_TITLE: {
+      // A routed session is better known by its name than by the command.
+      const char *title = server->session_router ? persist_session_name(pss) : NULL;
       gethostname(buffer, sizeof(buffer) - 1);
-      n = snprintf((char *)p, 1 + 4096, "%c%s (%s)", cmd, server->command, buffer);
-      break;
+      n = snprintf((char *)p, 1 + 4096, "%c%s (%s)", cmd, title != NULL ? title : server->command, buffer);
+    } break;
     case SET_PREFERENCES:
       n = snprintf((char *)p, 1 + 4096, "%c%s", cmd, server->prefs_json);
       break;
@@ -210,7 +213,6 @@ static bool check_auth(struct lws *wsi, struct pss_tty *pss) {
 
 int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, void *in, size_t len) {
   struct pss_tty *pss = (struct pss_tty *)user;
-  char buf[256];
   size_t n = 0;
 
   switch (reason) {
@@ -249,12 +251,20 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       pss->lws_close_status = LWS_CLOSE_STATUS_NOSTATUS;
 
       if (server->url_arg) {
-        while (lws_hdr_copy_fragment(wsi, buf, sizeof(buf), WSI_TOKEN_HTTP_URI_ARGS, n++) > 0) {
-          if (strncmp(buf, "arg=", 4) == 0) {
+        // Each fragment copied whole, however long: a fixed buffer would stop
+        // at the first arg that does not fit (a long cwd: or agent args) and
+        // silently drop every one after it — the name: included, so a restart
+        // would hit the default session instead of the one asked for.
+        for (int i = 0;; i++) {
+          int flen = lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, i);
+          if (flen <= 0) break;
+          char *frag = xmalloc((size_t)flen + 1);
+          if (lws_hdr_copy_fragment(wsi, frag, flen + 1, WSI_TOKEN_HTTP_URI_ARGS, i) > 0 && strncmp(frag, "arg=", 4) == 0) {
             pss->args = xrealloc(pss->args, (pss->argc + 1) * sizeof(char *));
-            pss->args[pss->argc] = strdup(&buf[4]);
+            pss->args[pss->argc] = strdup(&frag[4]);
             pss->argc++;
           }
+          free(frag);
         }
       }
 
@@ -268,10 +278,14 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       if (!pss->initialized) {
         if (pss->initial_cmd_index == sizeof(initial_cmds)) {
           pss->initialized = true;
+          if (server->persist) {
+            lws_callback_on_writable(wsi);
+            break;
+          }
           pty_resume(pss->process);
           break;
         }
-        if (send_initial_message(wsi, pss->initial_cmd_index) < 0) {
+        if (send_initial_message(wsi, pss, pss->initial_cmd_index) < 0) {
           lwsl_err("failed to send initial message, index: %d\n", pss->initial_cmd_index);
           lws_close_reason(wsi, LWS_CLOSE_STATUS_UNEXPECTED_CONDITION, NULL, 0);
           return -1;
@@ -285,6 +299,8 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
         lws_close_reason(wsi, pss->lws_close_status, NULL, 0);
         return 1;
       }
+
+      if (server->persist) return persist_writable(pss);
 
       if (pss->pty_buf != NULL) {
         wsi_output(wsi, pss->pty_buf);
@@ -321,6 +337,10 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
       switch (command) {
         case INPUT:
           if (!server->writable) break;
+          if (server->persist) {
+            persist_input(pss, pss->buffer + 1, pss->len - 1);
+            break;
+          }
           int err = pty_write(pss->process, pty_buf_init(pss->buffer + 1, pss->len - 1));
           if (err) {
             lwsl_err("uv_write: %s (%s)\n", uv_err_name(err), uv_strerror(err));
@@ -328,19 +348,35 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
           }
           break;
         case RESIZE_TERMINAL:
+          if (server->persist) {
+            uint16_t columns = 0, rows = 0;
+            json_object_put(parse_window_size(pss->buffer + 1, pss->len - 1, &columns, &rows));
+            persist_resize(pss, columns, rows);
+            break;
+          }
           if (pss->process == NULL) break;
           json_object_put(
               parse_window_size(pss->buffer + 1, pss->len - 1, &pss->process->columns, &pss->process->rows));
           pty_resize(pss->process);
           break;
         case PAUSE:
+          if (server->persist) {
+            persist_pause(pss, true);
+            break;
+          }
           pty_pause(pss->process);
           break;
         case RESUME:
+          if (server->persist) {
+            persist_pause(pss, false);
+            break;
+          }
           pty_resume(pss->process);
           break;
         case JSON_DATA:
           if (pss->process != NULL) break;
+          // Attached already, or evicted by a restart and on its way out.
+          if (server->persist && (pss->session != NULL || pss->lws_close_status > LWS_CLOSE_STATUS_NOSTATUS)) break;
           uint16_t columns = 0;
           uint16_t rows = 0;
           json_object *obj = parse_window_size(pss->buffer, pss->len, &columns, &rows);
@@ -360,6 +396,12 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
             }
           }
           json_object_put(obj);
+          if (server->persist) {
+            if (!persist_attach(pss, columns, rows)) return 1;
+            // Title and preferences first, as for a spawned process.
+            lws_callback_on_writable(wsi);
+            break;
+          }
           if (!spawn_process(pss, columns, rows)) return 1;
           break;
         default:
@@ -384,6 +426,9 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
         free(pss->args[i]);
       }
 
+      // A persistent session outlives its clients: detach, do not kill.
+      if (server->persist) persist_detach(pss);
+
       if (pss->process != NULL) {
         ((pty_ctx_t *)pss->process->ctx)->ws_closed = true;
         if (process_running(pss->process)) {
@@ -399,7 +444,14 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
         // stop accepting new ws connections
         lws_cancel_service(context);
 
-        if (process_running(pss->process)) {
+        if (server->persist) {
+          if (persist_kill_all() > 0) {
+            force_exit = true;
+            lwsl_notice("send ^C to force exit.\n");
+          } else {
+            exit(0);
+          }
+        } else if (process_running(pss->process)) {
           force_exit = true;
           lwsl_notice("send ^C to force exit.\n");
         } else {
