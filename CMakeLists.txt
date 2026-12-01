@@ -89,6 +89,8 @@ if(WIN32)
     # libuv static requires dbghelp for MiniDumpWriteDump/Sym* APIs
     list(APPEND LINK_LIBS shell32 ws2_32 dbghelp)
     if(MSVC)
+        # newer static libuv (vcpkg) uses WaitOnAddress/WakeByAddressSingle
+        list(APPEND LINK_LIBS synchronization)
         find_package(getopt CONFIG)
         if(getopt_FOUND)
             if(TARGET getopt::getopt_shared)
