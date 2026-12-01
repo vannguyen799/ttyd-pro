@@ -12,6 +12,8 @@
 // exactly the same sessions — matching the tmux-continuum persistence the
 // server already runs (the sessions survive on the host regardless).
 
+import { scopedKey } from '../storage-key';
+
 export type BarPosition = 'top' | 'bottom' | 'left' | 'right';
 
 // The five mutually-exclusive bar layouts the user picks between: the four
@@ -73,7 +75,7 @@ export interface TabsState {
 
 // Exported so the app can tell its own storage writes from those of another
 // browser tab pointed at the same deployment (see the `storage` listener).
-export const STORE_KEY = 'ttyd.tabs.v1';
+export const STORE_KEY = scopedKey('ttyd.tabs.v1');
 
 function sanitizeName(raw: string): string {
     return (raw || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 64);

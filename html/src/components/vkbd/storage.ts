@@ -1,5 +1,6 @@
 import type { KeyDef } from './types';
 import { parseRoute } from '../tabs/model';
+import { scopedKey } from '../storage-key';
 
 const STORAGE_KEY = 'ttyd.vkbd.v1';
 
@@ -177,8 +178,9 @@ export function ttydSessionBackend(): 'tmux' | 'screen' {
     return parseRoute(window.location.search).backend;
 }
 
+// Session names repeat across servers ("main"): keyed by the server's path too.
 function sessionKey(prefix: string): string {
-    return `${prefix}:${ttydSessionName()}`;
+    return scopedKey(`${prefix}:${ttydSessionName()}`);
 }
 
 function inputKey(): string {

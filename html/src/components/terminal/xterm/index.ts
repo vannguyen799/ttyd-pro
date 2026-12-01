@@ -13,6 +13,7 @@ import { OverlayAddon } from './addons/overlay';
 import { ZmodemAddon } from './addons/zmodem';
 import { bytesForKeyEvent, bytesForText } from '../../vkbd/actions';
 import { loadSettings as loadVkbdSettings } from '../../vkbd/storage';
+import { scopedKey } from '../../storage-key';
 
 import '@xterm/xterm/css/xterm.css';
 
@@ -814,7 +815,7 @@ export class Xterm {
         // login dialog on the next reconnect. ttyd's /token returns
         // base64("user:pass") — the exact string its check_auth() wants in the
         // Authorization header — so a saved token can be replayed verbatim.
-        const CRED_KEY = 'ttyd.cred.v1';
+        const CRED_KEY = scopedKey('ttyd.cred.v1');
         const stored = localStorage.getItem(CRED_KEY) || '';
         const fetchToken = (cred: string) =>
             fetch(this.options.tokenUrl, cred ? { headers: { Authorization: `Basic ${cred}` } } : undefined);
