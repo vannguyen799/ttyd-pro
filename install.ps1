@@ -46,13 +46,33 @@ try {
 
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     $Destination = Join-Path $BinDir "ttyd-pro.exe"
+    # Copies set aside by earlier updates; one a ttyd-pro still runs from stays locked and is kept.
+    # Only this script's own `.old-*` names: a caller's rollback copy under any other
+    # name (Kasa's `ttyd-pro.exe.kasa-rollback-*`) is the caller's to remove.
+    Get-ChildItem -Path $BinDir -Filter "ttyd-pro.exe.old-*" -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue }
     $InstalledHash = if (Test-Path $Destination) { (Get-FileHash -Algorithm SHA256 $Destination).Hash } else { $null }
     if ($InstalledHash -eq $Expected) {
         Write-Log "ttyd-pro is already up to date in $BinDir."
     } else {
         $NewDestination = "$Destination.new"
         Copy-Item -Force $AssetPath $NewDestination
-        Move-Item -Force $NewDestination $Destination
+        # A running ttyd-pro.exe cannot be overwritten, but it can be renamed: move it
+        # aside, so a running terminal keeps its file until it is restarted (as on
+        # Linux), and put it back if the new one cannot be moved in.
+        $Aside = $null
+        if (Test-Path $Destination) {
+            $Aside = "$Destination.old-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+            Move-Item -Force $Destination $Aside
+        }
+        try {
+            Move-Item -Force $NewDestination $Destination
+        } catch {
+            if ($Aside -and -not (Test-Path $Destination)) { Move-Item -Force $Aside $Destination }
+            Remove-Item -Force $NewDestination -ErrorAction SilentlyContinue
+            throw
+        }
+        if ($Aside) { Remove-Item -Force $Aside -ErrorAction SilentlyContinue }
         Write-Log "Installed ttyd-pro to $Destination"
     }
 } finally {
