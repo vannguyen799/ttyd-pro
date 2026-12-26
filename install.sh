@@ -132,7 +132,7 @@ fi
 [ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 verification failed"
 
 # macOS releases up to 1.14.1 load Homebrew's libraries; later ones carry them.
-if [ "$PLATFORM" = macos ] && LC_ALL=C grep -q 'libwebsockets[^/]*\.dylib' "$TMP_DIR/$ASSET"; then
+if [ "$PLATFORM" = macos ] && LC_ALL=C grep -aq '/libwebsockets/lib/' "$TMP_DIR/$ASSET"; then
     command -v brew >/dev/null 2>&1 || die "Homebrew is required for the macOS runtime libraries: https://brew.sh"
     log "Ensuring macOS runtime libraries are installed..."
     brew list --versions libwebsockets json-c libuv openssl@3 >/dev/null 2>&1 ||
