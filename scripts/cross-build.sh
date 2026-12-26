@@ -9,6 +9,7 @@ CROSS_ROOT="${CROSS_ROOT:-/opt/cross}"
 STAGE_ROOT="${STAGE_ROOT:-/opt/stage}"
 BUILD_ROOT="${BUILD_ROOT:-/opt/build}"
 BUILD_TARGET="${BUILD_TARGET:-x86_64}"
+PATCH_DIR="$(cd "$(dirname "$0")" && pwd)/patches"
 
 ZLIB_VERSION="${ZLIB_VERSION:-1.3.2}"
 JSON_C_VERSION="${JSON_C_VERSION:-0.18}"
@@ -72,8 +73,9 @@ build_openssl() {
         case ${BUILD_TARGET} in
             s390x) openssl_cflags="${openssl_cflags} -march=z10" ;;
             win32)
-                curl -fSsL --retry 5 --retry-delay 2 --retry-all-errors \
-                    https://github.com/openssl/openssl/pull/29826.patch | patch -p1
+                # https://github.com/openssl/openssl/pull/29826, kept here: GitHub answers
+                # its patch links with 429 to CI machines.
+                patch -p1 < "${PATCH_DIR}/openssl-29826-mingw.patch"
                 ;;
         esac
         env CC=gcc CROSS_COMPILE="${TARGET}-" CFLAGS="${openssl_cflags}" \
