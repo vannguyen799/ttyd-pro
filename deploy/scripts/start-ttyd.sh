@@ -365,6 +365,16 @@ ensure_tmux_plugin() {
     return 0
 }
 
+# tmux, given up on after a few seconds (124, or 137 when it had to be killed).
+# macOS has no timeout(1): there it runs unbounded, as before.
+tmux_bounded() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 1 5 tmux "$@" 2>/dev/null
+    else
+        tmux "$@" 2>/dev/null
+    fi
+}
+
 PERSIST_CONF="$(cd "$SCRIPT_DIR/.." && pwd)/config/tmux-persist.conf"
 if command -v tmux >/dev/null 2>&1 && [ -f "$PERSIST_CONF" ]; then
     USER_TMUX_CONF="$HOME/.tmux.conf"
@@ -399,11 +409,16 @@ if command -v tmux >/dev/null 2>&1 && [ -f "$PERSIST_CONF" ]; then
     # config there instead: continuum only auto-restores on a server that
     # started seconds ago, so this picks up the plugins without disturbing
     # the sessions already open.
-    if ! tmux has-session 2>/dev/null; then
-        tmux start-server 2>/dev/null || true
-    else
-        tmux source-file "$USER_TMUX_CONF" 2>/dev/null || true
-    fi
+    #
+    # Every call is bounded: a wedged tmux server accepts the client and never
+    # answers, and waiting for it here means ttyd never binds its port. This
+    # step is optional, the web terminal is not.
+    tmux_bounded has-session
+    case $? in
+        0) tmux_bounded source-file "$USER_TMUX_CONF" || true ;;
+        124|137) echo -e "${YELLOW}Warning: the tmux server does not answer — starting ttyd without it${NC}" ;;
+        *) tmux_bounded start-server || true ;;
+    esac
 fi
 
 print_banner() {
