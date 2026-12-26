@@ -103,10 +103,6 @@ if [ "$PLATFORM" = macos ]; then
         x86_64|aarch64) ;;
         *) die "macOS releases are only available for x86_64 and Apple Silicon" ;;
     esac
-    command -v brew >/dev/null 2>&1 || die "Homebrew is required for the macOS runtime libraries: https://brew.sh"
-    log "Ensuring macOS runtime libraries are installed..."
-    brew list --versions libwebsockets json-c libuv openssl@3 >/dev/null 2>&1 ||
-        brew install libwebsockets json-c libuv openssl@3
 fi
 
 ASSET="ttyd-pro-${PLATFORM}-${RELEASE_ARCH}"
@@ -134,6 +130,14 @@ else
     ACTUAL=$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')
 fi
 [ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 verification failed"
+
+# macOS releases up to 1.14.1 load Homebrew's libraries; later ones carry them.
+if [ "$PLATFORM" = macos ] && LC_ALL=C grep -q 'libwebsockets[^/]*\.dylib' "$TMP_DIR/$ASSET"; then
+    command -v brew >/dev/null 2>&1 || die "Homebrew is required for the macOS runtime libraries: https://brew.sh"
+    log "Ensuring macOS runtime libraries are installed..."
+    brew list --versions libwebsockets json-c libuv openssl@3 >/dev/null 2>&1 ||
+        brew install libwebsockets json-c libuv openssl@3
+fi
 
 mkdir -p "$INSTALL_DIR"
 [ -w "$INSTALL_DIR" ] || die "$INSTALL_DIR is not writable; choose a user-owned path with --bin-dir"

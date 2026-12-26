@@ -17,52 +17,25 @@ on:
 
 jobs:
   macos:
+    # Both on Intel machines: GitHub often has no arm64 one to give. The
+    # script builds for either architecture on either.
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15-intel
             arch: x86_64
-          - runner: macos-26
+            target: x86_64
+          - runner: macos-15-intel
             arch: aarch64
+            target: arm64
     runs-on: ${{ matrix.runner }}
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      # Homebrew has no bottles for Intel any more: what the image already has
-      # is used as it is, an upgrade would compile cmake, python and openssl.
-      HOMEBREW_NO_INSTALL_UPGRADE: 1
-      LIBWEBSOCKETS_VERSION: 4.5.7
     steps:
       - uses: actions/checkout@v6
-      - name: Install dependencies
-        run: |
-          for formula in cmake json-c libuv openssl@3; do
-            brew list --versions "$formula" || brew install "$formula"
-          done
-          # Its headers would be found before those of openssl@3.
-          if brew list --versions openssl@4; then brew unlink openssl@4; fi
-      # Built here, static, in the version of scripts/cross-build.sh: Homebrew's
-      # own is linked to another OpenSSL and pulls in a source build on Intel.
-      - name: Build libwebsockets
-        run: |
-          curl -fSsL --retry 5 --retry-delay 2 --retry-all-errors \
-            "https://github.com/warmcat/libwebsockets/archive/v${LIBWEBSOCKETS_VERSION}.tar.gz" | tar xz -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/libwebsockets-${LIBWEBSOCKETS_VERSION}"
-          perl -pi -e 's/ websockets_shared//g' cmake/libwebsockets-config.cmake.in
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/lws" -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
-            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DDISABLE_WERROR=ON \
-            -DLWS_WITHOUT_TESTAPPS=ON -DLWS_WITH_SSL=ON -DLWS_WITH_LIBUV=ON -DLWS_WITH_SHARED=OFF \
-            -DLWS_UNIX_SOCK=ON -DLWS_IPV6=ON -DLWS_WITH_HTTP2=ON -DLWS_WITH_HTTP_STREAM_COMPRESSION=ON \
-            -DLWS_WITHOUT_CLIENT=ON -DLWS_WITHOUT_EXTENSIONS=OFF -DLWS_WITH_SECURE_STREAMS=OFF \
-            -DLWS_WITH_SYS_STATE=OFF -DLWS_WITH_SYS_SMD=OFF -DLWS_CTEST_INTERNET_AVAILABLE=OFF
-          cmake --build build --parallel --target install
-      - name: Build
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/lws;$(brew --prefix)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
-          cmake --build build --parallel
-          otool -L build/ttyd
-          build/ttyd --version
+      - name: Build (${{ matrix.target }})
+        env:
+          BUILD_ARCH: ${{ matrix.target }}
+        run: ./scripts/macos-build.sh
       - uses: actions/upload-artifact@v7
         with:
           name: ttyd.macos-${{ matrix.arch }}
