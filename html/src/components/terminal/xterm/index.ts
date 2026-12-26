@@ -138,6 +138,13 @@ enum Command {
 }
 type Preferences = ITerminalOptions & ClientOptions;
 
+// Automatic reconnects in a row without one byte of terminal output between
+// them. A proxy in front of a dead ttyd can accept the socket and then close
+// it, which looks like a drop each time: retry with a growing pause, then stop
+// and leave it to the reader.
+const MAX_SILENT_RECONNECTS = 6;
+const reconnectDelay = (attempt: number) => (attempt === 0 ? 0 : Math.min(8000, 500 * 2 ** (attempt - 1)));
+
 export type RendererType = 'dom' | 'canvas' | 'webgl';
 
 export interface ClientOptions {
@@ -243,6 +250,8 @@ export class Xterm {
     private autoReconnectSetup = false;
     private resumeDisposables: IDisposable[] = [];
     private pendingReconnectKey?: IDisposable;
+    private silentReconnects = 0;
+    private reconnectTimer = 0;
     // Send `restart` on the next connect() only — see restartOnNextConnect().
     private restartNext = false;
 
@@ -331,6 +340,7 @@ export class Xterm {
         this.reconnect = false;
         this.doReconnect = false;
         this.autoReconnectSetup = false;
+        window.clearTimeout(this.reconnectTimer);
         for (const d of this.resumeDisposables) d.dispose();
         this.resumeDisposables.length = 0;
         this.dispose();
@@ -1254,6 +1264,7 @@ color:#f0f0f0;background:rgba(16,16,16,0.55);border:3px dashed rgba(240,240,240,
             const rs = this.socket?.readyState;
             if (rs === WebSocket.OPEN || rs === WebSocket.CONNECTING) return;
             console.log('[ttyd] page visible, socket not open — auto-reconnecting');
+            this.silentReconnects = 0;
             this.startReconnect();
         };
 
@@ -1267,6 +1278,7 @@ color:#f0f0f0;background:rgba(16,16,16,0.55);border:3px dashed rgba(240,240,240,
 
     @bind
     private startReconnect() {
+        window.clearTimeout(this.reconnectTimer);
         this.reconnecting = true;
         this.doReconnect = true;
         this.pendingReconnectKey?.dispose();
@@ -1426,18 +1438,23 @@ color:#f0f0f0;background:rgba(16,16,16,0.55);border:3px dashed rgba(240,240,240,
         this.dispose();
 
         // 1000: CLOSE_NORMAL
-        if (event.code !== 1000 && this.doReconnect) {
-            this.startReconnect();
+        if (event.code !== 1000 && this.doReconnect && this.silentReconnects < MAX_SILENT_RECONNECTS) {
+            // `reconnecting` stays false while it waits, so coming back to the
+            // tab or online reconnects at once.
+            overlayAddon.showOverlay('Reconnecting...');
+            this.reconnectTimer = window.setTimeout(this.startReconnect, reconnectDelay(this.silentReconnects++));
         } else if (this.closeOnDisconnect) {
             window.close();
         } else {
-            // No auto-reconnect (normal close, or doReconnect was cleared by a
-            // socket error). Offer a manual reconnect on Enter, but leave
+            // No auto-reconnect (normal close, doReconnect was cleared by a
+            // socket error, or too many tries brought nothing). Offer a manual reconnect on Enter, but leave
             // `reconnecting` false so the visibility handler can still take over
             // when the user returns to a backgrounded mobile tab.
             const { terminal } = this;
             this.pendingReconnectKey = terminal.onKey(e => {
-                if (e.domEvent.key === 'Enter') this.startReconnect();
+                if (e.domEvent.key !== 'Enter') return;
+                this.silentReconnects = 0;
+                this.startReconnect();
             });
             overlayAddon.showOverlay('Press ⏎ to Reconnect');
         }
@@ -1486,6 +1503,7 @@ color:#f0f0f0;background:rgba(16,16,16,0.55);border:3px dashed rgba(240,240,240,
 
         switch (cmd) {
             case Command.OUTPUT:
+                this.silentReconnects = 0;
                 this.writeFunc(data);
                 break;
             case Command.SET_WINDOW_TITLE:
